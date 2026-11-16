@@ -87,7 +87,7 @@ OPENAI_API_KEY=... python nlpcli.py --text "show disk usage" --run
 ## Tests
 
 ```bash
-python test_nlpcli.py             # 20/20 — no network, no key, under a second
+python test_nlpcli.py             # all cases pass — no network, no key, under a second
 python test_nlpcli.py --original  # the old gate, scored on the same cases
 ```
 

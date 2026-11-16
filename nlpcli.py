@@ -17,6 +17,8 @@ model produced was passed to `subprocess.run(shell=True)` unexamined.
 
 import argparse
 import os
+import posixpath
+import re
 import shlex
 import subprocess
 import sys
@@ -50,10 +52,11 @@ ip ss netstat dmesg
 # has to be named here.
 BANNED_ARGS = {
     "find": frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir",
-                       "-fprint", "-fprintf", "-fls"}),
+                       "-fprint", "-fprint0", "-fprintf", "-fls"}),
     # -f/--file reads the awk program from a file, so the braces that
     # UNSAFE_CHARS relies on never appear in the command line at all.
-    "awk": frozenset({"-f", "--file", "-e", "--source"}),
+    "awk": frozenset({"-f", "--file", "-e", "--source", "-i", "--include",
+                      "-l", "--load", "-E", "--exec"}),
     # `ip` is only an inspection tool in its show forms; these mutate.
     "ip": frozenset({"add", "del", "delete", "set", "change", "replace",
                      "flush", "append"}),
@@ -62,6 +65,40 @@ BANNED_ARGS = {
     "dmesg": frozenset({"-C", "--clear", "-c", "--read-clear",
                         "-w", "--follow"}),
 }
+
+# `sort -o FILE` and `--compress-program` write a file / run a program, and
+# several tools loop or block forever (`tail -f`, `netstat -c`, `free -s`).
+# Long options are matched as getopt does: any unambiguous-looking prefix
+# (`--out`) counts as the full name, and `--output=FILE` as `--output`.
+BANNED_LONG = {
+    "sort": ("--output", "--compress-program"),
+    "tail": ("--follow", "--retry"),
+    "netstat": ("--continuous",),
+    "free": ("--seconds",),
+    "date": ("--set",),
+    "dmesg": ("--console-level", "--console-on", "--console-off", "--clear",
+              "--read-clear", "--follow"),
+    "awk": ("--file", "--source", "--include", "--load", "--exec"),
+}
+# Single letters banned anywhere inside a short-option cluster (`-fn5`, `-ho`).
+BANNED_SHORT = {
+    "sort": "o",
+    "tail": "fF",
+    "netstat": "c",
+    "free": "s",
+    "date": "s",
+    "dmesg": "Ccwn",
+    "awk": "fieEl",
+}
+# Programs that read file *contents*: /dev, /proc and /sys are off limits to
+# them (`cat /dev/zero | wc -c` never ends; `cat /proc/self/environ` is a
+# secrets read).
+CONTENT_READERS = frozenset(
+    "cat head tail nl wc sort uniq cut tr column grep egrep fgrep awk file".split())
+FORBIDDEN_ROOTS = ("/dev", "/proc", "/sys")
+# The environment handed to a command never carries credentials.
+SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH", re.I)
+RUN_TIMEOUT = 10
 
 # `|` is the only shell operator allowed. Everything here can chain, redirect,
 # substitute or escape, so it is rejected in the raw string before parsing.
@@ -114,6 +151,61 @@ def check(command):
         banned = BANNED_ARGS.get(prog, frozenset()).intersection(argv[1:])
         if banned:
             return "%s %s can modify the system" % (prog, sorted(banned)[0])
+        reason = _check_flags(prog, argv[1:])
+        if reason:
+            return reason
+    return None
+
+
+def _check_flags(prog, args):
+    """Per-program rules the exact-token BANNED_ARGS cannot express."""
+    for arg in args:
+        if arg.startswith("--"):
+            name = arg[2:].split("=", 1)[0]
+            for long_opt in BANNED_LONG.get(prog, ()):
+                if name and long_opt[2:].startswith(name):
+                    return "%s %s can write, run a program or never return" % (
+                        prog, long_opt)
+        elif arg.startswith("-") and len(arg) > 1:
+            hit = set(arg[1:]) & set(BANNED_SHORT.get(prog, ""))
+            if hit:
+                return "%s -%s can write, run a program or never return" % (
+                    prog, sorted(hit)[0])
+
+    operands = [a for a in args if not a.startswith("-")]
+
+    if prog in CONTENT_READERS:
+        for arg in args:
+            for piece in arg.split("="):
+                if not piece.startswith("/"):
+                    continue
+                path = posixpath.normpath(piece)
+                for root in FORBIDDEN_ROOTS:
+                    if path == root or path.startswith(root + "/"):
+                        return "%s may not read %s" % (prog, root)
+    if prog in ("grep", "egrep", "fgrep"):
+        recursive = any(a in ("-r", "-R", "--recursive", "--dereference-recursive")
+                        or (a.startswith("-") and not a.startswith("--")
+                            and set(a[1:]) & set("rR")) for a in args)
+        if recursive and any(posixpath.normpath(o) == "/" for o in operands):
+            return "recursive grep from / would read /proc and /dev"
+    if prog == "uniq" and len(operands) > 1:
+        return "uniq with an output file operand writes that file"
+    if prog == "hostname" and operands:
+        return "hostname NAME sets the hostname"
+    if prog == "ps":
+        for arg in operands:
+            if "e" in arg or "E" in arg:
+                return "ps with the BSD 'e' modifier prints other processes' environments"
+        for arg in args:
+            if arg.startswith("-") and not arg.startswith("--") and "E" in arg:
+                return "ps -E style options are not allowed"
+    if prog == "ip":
+        verbs = operands
+        if len(verbs) >= 2 and verbs[1] not in ("show", "list"):
+            return "ip %s %s is not a show form" % (verbs[0], verbs[1])
+        if len(verbs) == 1 and verbs[0] in ("netns", "tunnel", "tuntap", "xfrm"):
+            return "ip %s is not a plain inspection command" % verbs[0]
     return None
 
 
@@ -171,7 +263,13 @@ def main():
 
     # ponytail: shell=True is acceptable only because check() rejected every
     # metacharacter except `|`. The allowlist is the trust boundary, not this.
-    result = subprocess.run(command, shell=True, capture_output=True, text=True)
+    env = {k: v for k, v in os.environ.items() if not SECRET_ENV.search(k)}
+    try:
+        result = subprocess.run(command, shell=True, capture_output=True,
+                                text=True, env=env, timeout=RUN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print("Killed: command ran longer than %d seconds." % RUN_TIMEOUT)
+        return 124
     sys.stdout.write(result.stdout)
     sys.stderr.write(result.stderr)
     return result.returncode
